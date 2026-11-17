@@ -22,12 +22,14 @@ class ProtectionResult(tuple):
     """
     Dual-compatibility result supporting:
     - Unpacking: orig_emb, prot_emb, distance = protect_image(...)
-    - Attribute access: result.original_embedding, result.protected_embedding, result.distance, result.ssim
-    - Dict key access: result["distance"], result["ssim"], result["model_name"], result["metric_name"]
+    - Attribute access: result.original_embedding, result.protected_embedding,
+                        result.distance, result.ssim, result.verified,
+                        result.threshold, result.fooled, result.verify_result
+    - Dict key access: result["distance"], result["ssim"], result["verified"]
     """
     def __new__(cls, orig_emb: list, prot_emb: list, distance: float,
                 model_name: str = "VGG-Face", metric_name: str = "Cosine distance",
-                ssim: float = 0.99):
+                ssim: float = 0.99, verify_result: dict = None):
         instance = super().__new__(cls, (orig_emb, prot_emb, distance))
         instance.original_embedding = orig_emb
         instance.protected_embedding = prot_emb
@@ -35,6 +37,12 @@ class ProtectionResult(tuple):
         instance.model_name = model_name
         instance.metric_name = metric_name
         instance.ssim = ssim
+        instance.verify_result = verify_result or {}
+        instance.threshold = float(instance.verify_result.get("threshold", 0.68))
+        # verified=True means model thinks it's the SAME person (NOT fooled)
+        # verified=False means distance > threshold -> model CANNOT recognize the face (FOOLED!)
+        instance.verified = bool(instance.verify_result.get("verified", distance < instance.threshold))
+        instance.fooled = not instance.verified
         return instance
 
     def __getitem__(self, item):
@@ -48,9 +56,10 @@ class ProtectionResult(tuple):
         return getattr(self, key, default)
 
     def __repr__(self):
+        verdict_str = "FOOLED" if self.fooled else "NOT_FOOLED"
         return (
             f"ProtectionResult(distance={self.distance:.4f}, ssim={self.ssim:.4f}, "
-            f"model={self.model_name!r}, metric={self.metric_name!r})"
+            f"threshold={self.threshold}, verdict={verdict_str})"
         )
 
 
@@ -220,9 +229,28 @@ def protect_image(
         if not success or not os.path.exists(output_path):
             raise IOError("We couldn't generate an adjusted copy. Your original photo is unchanged.")
 
-        # Step 4: Measure embedding of the saved encoded file to verify proof
+        # Step 4: Run official DeepFace.verify between original and saved protected image
+        try:
+            v_res = DeepFace.verify(
+                img1_path=image_path,
+                img2_path=output_path,
+                model_name=model_name,
+                distance_metric="cosine",
+                enforce_detection=True,
+            )
+            distance = float(v_res.get("distance", 0.0))
+        except Exception:
+            protected_embedding = get_face_embedding(output_path, model_name=model_name)
+            distance = compute_cosine_distance(original_embedding, protected_embedding)
+            v_res = {
+                "distance": distance,
+                "threshold": 0.68,
+                "verified": distance < 0.68,
+                "model": model_name,
+                "similarity_metric": "cosine",
+            }
+
         protected_embedding = get_face_embedding(output_path, model_name=model_name)
-        distance = compute_cosine_distance(original_embedding, protected_embedding)
 
         # Calculate SSIM against the re-read saved file to ensure true encoded quality
         saved_encoded_bgr = cv2.imread(output_path)
@@ -238,6 +266,7 @@ def protect_image(
             model_name=model_name,
             metric_name="Cosine distance",
             ssim=ssim_score,
+            verify_result=v_res,
         )
 
     except Exception as exc:

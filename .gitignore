@@ -5,3 +5,4 @@ test_*.py
 sample_images/test_*.jpg
 sample_images/test_*.png
 sample_images/sample1_protected.png
+.gitignore

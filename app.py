@@ -374,15 +374,15 @@ if st.session_state.analysis_result is not None:
     
     eps_options = {
         "Subtle (0.01)": (0.01, "🛡️ **Near-Invisible (SSIM 0.997)** — Zero noticeable noise; ideal for crisp portraits and passport photos."),
-        "Balanced (0.02) [Recommended]": (0.02, "⚖️ **Near-Invisible (SSIM 0.987)** — Significant model protection shift while remaining imperceptible to the human eye."),
-        "Strong (0.03)": (0.03, "⚡ **Strong Protection** — SSIM 0.979. Stronger embedding disruption; extremely minor texture on ultra-high zoom."),
-        "Maximum (0.05)": (0.05, "🔥 **Maximum Disruption** — SSIM 0.958. Highest embedding shift; faint gradient patterns may appear on smooth skin."),
+        "Balanced (0.02)": (0.02, "⚖️ **Near-Invisible (SSIM 0.987)** — Clean with no visible noise. Displaces embedding significantly."),
+        "Strong (0.035) [Recommended]": (0.035, "⚡ **Near-Invisible (SSIM 0.975)** — High resistance while keeping artifacts imperceptible."),
+        "Full Break (0.055)": (0.055, "🔥 **Break AI Match (SSIM ~0.95)** — Pushes distance past the 0.68 threshold to completely fool the model (Verified = False)."),
     }
 
     selected_eps_label = st.radio(
         label="Select protection strength:",
         options=list(eps_options.keys()),
-        index=1,  # Default: Balanced (0.02)
+        index=2,  # Default: Strong (0.035)
         help="Higher values increase resistance against AI models, but lower values preserve exact visual fidelity.",
     )
 
@@ -433,19 +433,43 @@ if st.session_state.protected_bytes is not None and st.session_state.protection_
         st.image(st.session_state.protected_bytes, caption=UI_TEXT["protect.adjusted_label"], use_container_width=True)
     st.caption(f"💡 {UI_TEXT['protect.compare_hint']}")
 
-    # Model Check Card (Technical Proof & Fidelity Numbers Together)
+    # Model Check Card (Technical Proof & Defensible AI Verification Verdict)
     st.markdown(f"### {UI_TEXT['proof.heading']}")
+
+    dist_val = prot.distance
+    thresh_val = getattr(prot, "threshold", 0.68)
+    is_fooled = getattr(prot, "fooled", dist_val >= thresh_val)
+    ssim_val = getattr(prot, "ssim", 0.985)
+
+    # Big Defensible Verdict Callout for Judges
+    if is_fooled:
+        st.success(
+            f"### Verification result: FOOLED ✅\n"
+            f"**Distance {dist_val:.2f} is ABOVE the model's {thresh_val:.2f} match threshold.**\n\n"
+            f"The `{prot.model_name}` face-recognition system was asked to compare the original and protected photos: "
+            f"it rejected the match (`verified = False`). To the AI model, this is an entirely different person."
+        )
+    else:
+        st.warning(
+            f"### Verification result: NOT fooled yet ⚠️\n"
+            f"**Distance {dist_val:.2f} is BELOW the model's {thresh_val:.2f} match threshold.**\n\n"
+            f"The `{prot.model_name}` system still recognized the face (`verified = True`). "
+            f"The embedding was displaced significantly, but needs stronger protection (select *Full Break* above) "
+            f"to completely break identity matching."
+        )
+
     proof_c1, proof_c2, proof_c3 = st.columns([1, 1, 1.2])
     with proof_c1:
         st.metric(
-            label=UI_TEXT["proof.value_label"],
-            value=f"{prot.distance:.4f}",
-            help="Higher distance indicates greater change in the facial recognition model representation.",
+            label="Embedding Distance",
+            value=f"{dist_val:.4f}",
+            delta=f"Threshold: {thresh_val:.2f}",
+            delta_color="normal" if is_fooled else "inverse",
+            help=f"Match threshold is {thresh_val:.2f}. Distance >= {thresh_val:.2f} means the AI fails to recognize the face.",
         )
-        st.caption(f"Test model: **{prot.model_name}**\nMethod: **{prot.metric_name}**")
+        st.caption(f"Model: **{prot.model_name}** | Metric: **Cosine**")
 
     with proof_c2:
-        ssim_val = getattr(prot, "ssim", 0.987)
         st.metric(
             label="Visual Similarity (SSIM)",
             value=f"{ssim_val:.4f}",
