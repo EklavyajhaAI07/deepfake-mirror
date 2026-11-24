@@ -1,8 +1,35 @@
+# Python bytecode
 __pycache__/
+*.py[cod]
+*$py.class
 *.pyc
-.pytest_cache/
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Testing & evaluation scripts/artifacts
 test_*.py
-sample_images/test_*.jpg
-sample_images/test_*.png
-sample_images/sample1_protected.png
-.gitignore
+run_offline_paired_swap.py
+eval_outputs/
+.pytest_cache/
+
+# Images & models (STRICT RULE: NO IMAGES / NO MODEL BINARIES COMMITTED)
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.onnx
+*.pt
+*.pth
+*.bin
+*.zip
+*.tar.gz
+sample_images/
+
+# Editor / OS configs
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
