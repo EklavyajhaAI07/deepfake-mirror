@@ -14,7 +14,7 @@ import os
 import cv2
 import numpy as np
 from PIL import Image
-from deepface import DeepFace
+from face_tools import detect_single_face_opencv
 
 
 class RiskResult(tuple):
@@ -116,27 +116,8 @@ def get_risk_score(image_path: str) -> RiskResult:
     except Exception as e:
         raise ValueError("We couldn't open this image. Try a different photo.") from e
 
-    # Detect face and landmarks using DeepFace extract_faces
-    try:
-        faces = DeepFace.extract_faces(
-            img_path=image_path,
-            detector_backend="opencv",
-            enforce_detection=True,
-        )
-    except Exception as exc:
-        raise ValueError("We couldn't detect a clear face. Try a well-lit photo with one visible face.") from exc
-
-    if not faces or len(faces) == 0:
-        raise ValueError("We couldn't detect a clear face. Try a well-lit photo with one visible face.")
-
-    if len(faces) > 1:
-        raise ValueError("We found more than one face. Please choose a photo of one person.")
-
-    face_info = faces[0]
-    if face_info.get("confidence", 0) == 0:
-        raise ValueError("We couldn't detect a clear face. Try a well-lit photo with one visible face.")
-
-    facial_area = face_info.get("facial_area", {})
+    # Detect face and landmarks using OpenCV Haar Cascade
+    facial_area = detect_single_face_opencv(image_path)
     x = facial_area.get("x", 0)
     y = facial_area.get("y", 0)
     w = facial_area.get("w", 0)

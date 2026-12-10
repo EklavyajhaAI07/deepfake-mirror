@@ -8,6 +8,7 @@ __pycache__/
 venv/
 .venv/
 env/
+.agents
 
 # Testing & evaluation scripts/artifacts
 test_*.py

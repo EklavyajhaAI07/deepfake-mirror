@@ -12,8 +12,7 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
-from deepface import DeepFace
-from deepface.modules import modeling
+from face_tools import detect_single_face_opencv, get_face_embedding, get_facenet_model
 
 try:
     import insightface
@@ -222,6 +221,7 @@ class ProtectionResult(tuple):
     def __new__(cls, orig_emb: list, prot_emb: list, distance: float,
                 model_name: str = "VGG-Face", metric_name: str = "Cosine distance",
                 ssim: float = None, crop_ssim: float = None, crop_rmse: float = None,
+                crop_lpips: float = None,
                 verify_result: dict = None, facial_area: dict = None,
                 swap_status: str = "Face-swap effect not measured",
                 arcface_distance: float = None, delta_png: float = None, delta_jpeg: float = None):
@@ -234,6 +234,7 @@ class ProtectionResult(tuple):
         instance.ssim = ssim
         instance.crop_ssim = crop_ssim
         instance.crop_rmse = crop_rmse
+        instance.crop_lpips = crop_lpips
         instance.facial_area = facial_area or {}
         instance.swap_status = swap_status
         instance.verify_result = verify_result or {}
@@ -308,15 +309,44 @@ def compute_ssim(img1: np.ndarray, img2: np.ndarray) -> float:
     return float(ssim_map.mean())
 
 
-def compute_crop_metrics(img1: np.ndarray, img2: np.ndarray, crop_box: tuple) -> dict:
+_LPIPS_MODEL = None
+
+
+def compute_lpips(img1_bgr: np.ndarray, img2_bgr: np.ndarray) -> float:
+    """
+    Computes Learned Perceptual Image Patch Similarity (LPIPS, AlexNet backbone)
+    between two BGR uint8 images. Lower is more perceptually similar (0 = identical).
+    Returns None if lpips is unavailable.
+    """
+    global _LPIPS_MODEL
+    try:
+        import lpips as _lpips_pkg
+    except ImportError:
+        return None
+
+    if _LPIPS_MODEL is None:
+        _LPIPS_MODEL = _lpips_pkg.LPIPS(net="alex", verbose=False)
+        _LPIPS_MODEL.eval()
+
+    def _to_tensor(bgr: np.ndarray) -> torch.Tensor:
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 127.5 - 1.0
+        return torch.from_numpy(rgb).permute(2, 0, 1).unsqueeze(0)
+
+    with torch.no_grad():
+        val = _LPIPS_MODEL(_to_tensor(img1_bgr), _to_tensor(img2_bgr))
+    return float(val.item())
+
+
+def compute_crop_metrics(img1: np.ndarray, img2: np.ndarray, crop_box: tuple, enable_lpips: bool = False) -> dict:
     """
     Computes visual fidelity metrics localized to the edited face-crop box:
     - full_ssim: overall image SSIM
     - crop_ssim: SSIM strictly on the face crop
     - crop_rmse: color RGB root-mean-square error on the face crop
+    - crop_lpips: perceptual LPIPS distance on the face crop (lower is better)
     """
     if img1 is None or img2 is None or crop_box is None:
-        return {"full_ssim": None, "crop_ssim": None, "crop_rmse": None}
+        return {"full_ssim": None, "crop_ssim": None, "crop_rmse": None, "crop_lpips": None}
 
     full_ssim = compute_ssim(img1, img2)
 
@@ -326,7 +356,7 @@ def compute_crop_metrics(img1: np.ndarray, img2: np.ndarray, crop_box: tuple) ->
     x2, y2 = min(img_w, x + w), min(img_h, y + h)
 
     if x2 <= x1 or y2 <= y1:
-        return {"full_ssim": full_ssim, "crop_ssim": None, "crop_rmse": None}
+        return {"full_ssim": full_ssim, "crop_ssim": None, "crop_rmse": None, "crop_lpips": None}
 
     c1 = img1[y1:y2, x1:x2]
     c2 = img2[y1:y2, x1:x2]
@@ -334,11 +364,13 @@ def compute_crop_metrics(img1: np.ndarray, img2: np.ndarray, crop_box: tuple) ->
     crop_ssim = compute_ssim(c1, c2)
     diff = c1.astype(np.float64) - c2.astype(np.float64)
     crop_rmse = float(np.sqrt(np.mean(diff ** 2)))
+    crop_lpips = compute_lpips(c1, c2) if enable_lpips else None
 
     return {
         "full_ssim": full_ssim,
         "crop_ssim": crop_ssim,
         "crop_rmse": crop_rmse,
+        "crop_lpips": crop_lpips,
     }
 
 
@@ -386,8 +418,9 @@ def create_feathered_mask(height: int, width: int) -> np.ndarray:
 
     # Elliptical distance metric
     dist_sq = (x_coords / 0.88) ** 2 + (y_coords / 0.94) ** 2
-    # Smooth cosine falloff
-    raw_mask = np.clip((1.0 - dist_sq) / 0.28, 0.0, 1.0)
+    # True raised-cosine falloff (C1-smooth with zero slope at both ends)
+    t = np.clip((1.0 - dist_sq) / 0.28, 0.0, 1.0)
+    raw_mask = 0.5 * (1.0 - np.cos(np.pi * t))
 
     # Gaussian blur to guarantee zero high-frequency transition at boundaries
     ksize = max(11, (min(height, width) // 15) | 1)
@@ -422,6 +455,7 @@ def protect_image(
     iterations: int = 40,
     learning_rate: float = 1.2,
     enable_vgg_verify: bool = False,
+    enable_lpips: bool = False,
     run_live_swap_delta: bool = False,
 ) -> ProtectionResult:
     """
@@ -461,27 +495,9 @@ def protect_image(
 
     img_h, img_w = orig_bgr.shape[:2]
 
-    # Face detection
-    try:
-        faces = DeepFace.extract_faces(
-            img_path=image_path,
-            detector_backend="opencv",
-            enforce_detection=True
-        )
-    except Exception as exc:
-        raise ValueError("We couldn't detect a clear face. Try a well-lit photo with one visible face.") from exc
-
-    if not faces or len(faces) == 0:
-        raise ValueError("We couldn't detect a clear face. Try a well-lit photo with one visible face.")
-
-    if len(faces) > 1:
-        raise ValueError("We found more than one face. Please choose a photo of one person.")
-
-    fa = faces[0]["facial_area"]
+    # Face detection via OpenCV Haar Cascade
+    fa = detect_single_face_opencv(image_path)
     fx, fy, fw, fh = fa["x"], fa["y"], fa["w"], fa["h"]
-
-    if fw < 50 or fh < 50:
-        raise ValueError("The face is too small to analyze reliably. Try a closer photo.")
 
     x1 = max(0, fx)
     y1 = max(0, fy)
@@ -495,16 +511,12 @@ def protect_image(
     # Step 1: Calculate clean input embedding directly from canonical image
     original_embedding = get_face_embedding(image_path, model_name=model_name)
 
-    # Step 2: Adversarial optimization on the face crop using PyTorch VGG-Face
+    # Step 2: Adversarial optimization on the face crop using InceptionResnetV1 (vggface2)
     try:
-        client = modeling.build_model(model_name=model_name, task="facial_recognition")
-        nn_model = client.model
-        nn_model.eval()
-
-        vgg_mean = torch.tensor([93.5940, 104.7624, 129.1863]).view(1, 3, 1, 1)
+        nn_model = get_facenet_model()
 
         crop_tensor = torch.from_numpy(face_crop).float().permute(2, 0, 1).unsqueeze(0)
-        delta = torch.zeros((1, 3, actual_h, actual_w), requires_grad=True)
+        delta = torch.empty_like(crop_tensor).uniform_(-max_delta_levels / 4.0, max_delta_levels / 4.0).requires_grad_(True)
         optimizer = torch.optim.Adam([delta], lr=learning_rate)
 
         # Elliptical feathered mask to prevent rectangular boundary seam
@@ -512,8 +524,9 @@ def protect_image(
         feathered_mask_t = torch.from_numpy(feathered_mask_np).permute(2, 0, 1).unsqueeze(0)
 
         with torch.no_grad():
+            crop_rgb = crop_tensor[:, [2, 1, 0], :, :]
             baseline_down = torch.nn.functional.interpolate(
-                crop_tensor - vgg_mean, size=(224, 224), mode="bilinear", align_corners=False
+                (crop_rgb - 127.5) / 128.0, size=(160, 160), mode="bilinear", align_corners=False
             )
             orig_feat = nn_model(baseline_down)
             orig_feat_norm = orig_feat / (torch.norm(orig_feat) + 1e-8)
@@ -523,9 +536,9 @@ def protect_image(
         for _ in range(iterations):
             optimizer.zero_grad()
             effective_delta = delta * feathered_mask_t
-            perturbed_crop = crop_tensor + effective_delta - vgg_mean
+            perturbed_rgb = (crop_tensor + effective_delta)[:, [2, 1, 0], :, :]
             perturbed_down = torch.nn.functional.interpolate(
-                perturbed_crop, size=(224, 224), mode="bilinear", align_corners=False
+                (perturbed_rgb - 127.5) / 128.0, size=(160, 160), mode="bilinear", align_corners=False
             )
             current_feat = nn_model(perturbed_down)
             current_feat_norm = current_feat / (torch.norm(current_feat) + 1e-8)
@@ -565,31 +578,11 @@ def protect_image(
         protected_embedding = get_face_embedding(output_path, model_name=model_name)
         distance = compute_cosine_distance(original_embedding, protected_embedding)
 
-        # Step 6: Optional DeepFace.verify() evaluation (disabled by default to preserve RAM)
+        # Step 6: Optional verify evaluation (DeepFace removed to conserve RAM)
         v_res = None
-        if enable_vgg_verify:
-            try:
-                raw_vr = DeepFace.verify(
-                    img1_path=image_path,
-                    img2_path=output_path,
-                    model_name=model_name,
-                    distance_metric="cosine",
-                    enforce_detection=True,
-                )
-                raw_threshold = raw_vr.get("threshold")
-                if raw_threshold is not None:
-                    v_res = {
-                        "distance": float(raw_vr.get("distance", distance if distance is not None else 0.0)),
-                        "threshold": float(raw_threshold),
-                        "verified": bool(raw_vr.get("verified", False)),
-                        "model": model_name,
-                        "similarity_metric": "cosine",
-                    }
-            except Exception:
-                v_res = None
 
         # Step 7: Measure visual quality where the edit happened (full frame + face crop)
-        fidelity_metrics = compute_crop_metrics(orig_bgr, saved_encoded_bgr, crop_box=(x1, y1, actual_w, actual_h))
+        fidelity_metrics = compute_crop_metrics(orig_bgr, saved_encoded_bgr, crop_box=(x1, y1, actual_w, actual_h), enable_lpips=enable_lpips)
 
         # Step 8: ArcFace (buffalo_l) embedding distance & paired swap delta
         arcface_dist = None
@@ -624,6 +617,7 @@ def protect_image(
             ssim=fidelity_metrics["full_ssim"],
             crop_ssim=fidelity_metrics["crop_ssim"],
             crop_rmse=fidelity_metrics["crop_rmse"],
+            crop_lpips=fidelity_metrics["crop_lpips"],
             verify_result=v_res,
             facial_area=fa,
             swap_status=swap_stat,

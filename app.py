@@ -626,6 +626,7 @@ if st.session_state.analysis_result is not None:
                     tmp_out_path,
                     epsilon=FIXED_EPSILON,
                     enable_vgg_verify=enable_vgg,
+                    enable_lpips=enable_vgg,
                     run_live_swap_delta=False,
                 )
                 with open(tmp_out_path, "rb") as f_out:
@@ -802,7 +803,7 @@ if st.session_state.protected_bytes is not None and st.session_state.protection_
                         <td style='padding: 8px;'>Exact PNG</td>
                         <td style='padding: 8px;'><strong style='color: #1F6F63;' class='mono-num'>+0.1070</strong></td>
                         <td style='padding: 8px;' class='mono-num'>0.9664</td>
-                        <td style='padding: 8px;'>Passed &check; (Inaudible & Disrupted)</td>
+                        <td style='padding: 8px;'>Passed &check; (Invisible & Disrupted)</td>
                     </tr>
                     <tr style='border-bottom: 1px solid #EDEFF2;'>
                         <td style='padding: 8px;'><strong>Subtle (±4 levels) [Active Preset]</strong></td>
